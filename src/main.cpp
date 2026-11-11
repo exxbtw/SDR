@@ -108,7 +108,7 @@ static void tx_build_buffer(int16_t *tx_buff, size_t tx_mtu, tx_mod_t mod)
 }
 
 #define SAMPLE_RATE  1e6
-#define RX_GAIN 10.0
+#define RX_GAIN 5.0
 #define TX_GAIN -40.0
 #define PRINT_EVERY 250 // печать статуса раз в 250 буферов (~0.5 с)
 #define NOISE_PEAK 20 // пик приёма ниже = на входе только шум
