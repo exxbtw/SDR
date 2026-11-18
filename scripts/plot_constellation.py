@@ -9,6 +9,9 @@ CHUNK = MTU # комплексных отсчетов одного буфера 
 
 START_BUF = 5500 # с какого буфера брать участок для scatter и созвездий
 NUM_BUF = 20 # сколько буферов брать (по всему файлу созвездия сливаются из-за дрейфа тактов)
+BLOOP = 0.05 # нормированная полоса петли синхронизации
+ZETA = 3.0 # коэффициент затухания (1 - критическое)
+GD = 1.0 # усиление детектора ошибки
 
 d = np.fromfile(NAME, dtype="<i2")
 d = d[: len(d) // 2 * 2]
@@ -32,7 +35,7 @@ h = np.ones(SPS)
 i_f = np.convolve(i, h)[:len(i)] / h.sum()
 q_f = np.convolve(q, h)[:len(q)] / h.sum()
 
-# символьная синхронизация (по участку)
+# символьная синхронизация (по участку, на всем файле смещение уплывает)
 mag = np.hypot(i_f[a:b], q_f[a:b])
 off = max(range(SPS), key=lambda k: mag[k::SPS].mean())
 print(f"Смещение границ символов: {off} из {SPS}")
@@ -93,7 +96,7 @@ for k, ax in enumerate(axs.ravel()):
     ax.title.set_fontsize(10)
 fig2.suptitle(f"Буферы {a // CHUNK}..{b // CHUNK} (отсчеты {a}..{b})")
 
-# ошибка схемы Гарднера от фазы стробирования, усредненная по участку
+# ошибка схемы Гарднера от фазы стробирования: e = Re{(y[k] - y[k-1]) * conj(y[k-1/2])}, усредненная по участку
 z = i_f + 1j * q_f
 def interp(t): # линейная интерполяция между соседними отсчетами
     n = np.floor(t).astype(int)
@@ -107,7 +110,7 @@ for tau in taus:
     y, y_prev, y_mid = interp(t), interp(t - SPS), interp(t - SPS / 2)
     g_err.append(np.mean(np.real((y - y_prev) * np.conj(y_mid))) / np.mean(np.abs(y) ** 2))
 
-#ошибка Гарднера от фазы стробирования
+# отдельное окно: ошибка Гарднера от фазы стробирования
 fig3, axg = plt.subplots(figsize=(7, 5), layout="constrained")
 axg.plot(taus, g_err, color="purple")
 axg.axhline(0, color="black", lw=0.8)
@@ -118,5 +121,75 @@ axg.set_ylabel("ошибка (норм.)")
 axg.set_xlim(0, SPS)
 axg.grid(True, alpha=0.3)
 axg.legend(loc="upper right")
+
+# символьная синхронизация: интерполятор -> детектор Гарднера -> ПИ-фильтр -> контроллер интерполяции
+theta = BLOOP / (SPS * (ZETA + 0.25 / ZETA))
+delta = 1 + 2 * ZETA * theta + theta ** 2
+ProportionalGain = -4 * ZETA * theta / (delta * GD * SPS) # G1
+IntegratorGain = -4 * theta ** 2 / (delta * GD * SPS) # G2
+
+alpha = 0.5
+InterpFilterCoeff = np.array([[0, 0, 1, 0], # квадратичный интерполятор
+                              [-alpha, 1 + alpha, -(1 - alpha), -alpha],
+                              [alpha, -alpha, -alpha, alpha]])
+InterpFilterState = np.zeros(3, dtype=complex)
+TEDBuffer = np.zeros(SPS, dtype=complex)
+TriggerHistory = np.zeros(SPS, dtype=bool)
+Trigger = False
+mu, Counter = 0.0, 0.0
+LoopFilterState, LoopPreviousInput = 0.0, 0.0
+
+zs = z[a:b]
+zs = zs / np.sqrt(np.mean(np.abs(zs) ** 2)) # символ единичной амплитуды, как в примерах книги
+sync_sym, sync_tau = [], []
+for n in range(len(zs)):
+    # интерполятор
+    ySeq = np.concatenate(([zs[n]], InterpFilterState))
+    filtOut = np.sum((InterpFilterCoeff @ ySeq) * np.array([1, mu, mu ** 2]))
+    InterpFilterState = ySeq[:3]
+    mu_used = mu
+    # детектор ошибки Гарднера
+    if Trigger:
+        sync_sym.append(filtOut)
+        sync_tau.append(n - 2 + mu_used) # mu = 0 соответствует отсчету n-2
+    if Trigger and not TriggerHistory[1:].any():
+        mid = (TEDBuffer[SPS // 2 - SPS % 2] + TEDBuffer[SPS // 2]) / 2
+        e = np.real(mid) * (np.real(TEDBuffer[0]) - np.real(filtOut)) + np.imag(mid) * (np.imag(TEDBuffer[0]) - np.imag(filtOut))
+    else:
+        e = 0.0
+    nTrig = TriggerHistory[1:].sum() + Trigger
+    if nTrig == 1:
+        TEDBuffer = np.concatenate((TEDBuffer[1:], [filtOut]))
+    elif nTrig > 1:
+        TEDBuffer = np.concatenate((TEDBuffer[2:], [0, filtOut]))
+    # ПИ-фильтр петли
+    loopFiltOut = LoopPreviousInput + LoopFilterState
+    g = e * ProportionalGain + loopFiltOut
+    LoopFilterState = loopFiltOut
+    LoopPreviousInput = e * IntegratorGain
+    # контроллер интерполяции
+    d = g + 1 / SPS
+    TriggerHistory = np.append(TriggerHistory[1:], Trigger)
+    Trigger = Counter < d
+    if Trigger:
+        mu = Counter / d
+    Counter = (Counter - d) % 1
+sync_sym = np.array(sync_sym) * np.sqrt(np.mean(np.abs(z[a:b]) ** 2))
+sync_tau = np.array(sync_tau)
+print(f"Синхронизация: символов {len(sync_sym)}, шаг в среднем {np.diff(sync_tau).mean():.4f} отсчета на символ, положение в конце {np.median(sync_tau[-500:] % SPS):.2f}")
+
+# отдельное окно: созвездие после синхронизации и положение отсчета в символе (tau = mu * Ts)
+fig4, (axs1, axs2) = plt.subplots(1, 2, figsize=(11, 5), layout="constrained")
+axs1.scatter(sync_sym.real, sync_sym.imag, s=2, alpha=0.1, color="green", rasterized=True)
+setup_iq(axs1, f"Созвездие после синхронизации ({len(sync_sym)} символов)")
+axs2.plot(sync_tau % SPS, ".", ms=2, color="purple")
+axs2.axhline(off, color="gray", lw=0.8, ls="--", label=f"фикс. смещение {off}")
+axs2.set_ylim(0, SPS)
+axs2.set_title("Положение отсчета внутри символа")
+axs2.set_xlabel("номер символа")
+axs2.set_ylabel("отсчет внутри символа")
+axs2.grid(True, alpha=0.3)
+axs2.legend(loc="upper right")
+fig4.suptitle(f"Буферы {a // CHUNK}..{b // CHUNK}, BLOOP={BLOOP}, ZETA={ZETA}, GD={GD}")
 
 plt.show()
