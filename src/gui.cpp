@@ -692,6 +692,8 @@ class SdrWorker {
     LOGI("Start...");
 
     auto last_gain_apply = std::chrono::steady_clock::now();
+    double rx_pending = cur_rx, tx_pending = cur_tx;  // значения с ползунков, ждущие успокоения
+    auto rx_pending_since = last_gain_apply, tx_pending_since = last_gain_apply;
     int consecutive_err = 0;
 
     while (!stop_) {
@@ -728,21 +730,40 @@ class SdrWorker {
       auto now = std::chrono::steady_clock::now();
       if (now - last_gain_apply > std::chrono::milliseconds(100)) {
         last_gain_apply = now;
+        // Усиление применяем только когда ползунок "успокоился" (300 мс без изменений):
+        // setGain - синхронный запрос к AD9361 по USB, он блокирует этот же поток, который
+        // читает RX и шлёт TX с меткой на 4 мс вперёд. При перетаскивании ползунка такие
+        // вызовы шли подряд, метки времени уезжали в прошлое и TX переставал уходить.
+        bool gain_changed = false;
         double g = P.rx_gain;
-        if (g != cur_rx) {
-          if (SoapySDRDevice_setGain(sdr, SOAPY_SDR_RX, channels[0], g) != 0)
+        if (g != rx_pending) { rx_pending = g; rx_pending_since = now; }
+        if (rx_pending != cur_rx && now - rx_pending_since > std::chrono::milliseconds(300)) {
+          if (SoapySDRDevice_setGain(sdr, SOAPY_SDR_RX, channels[0], rx_pending) != 0)
             LOGW("setGain rx fail: %s", SoapySDRDevice_lastError());
           else
-            LOGI("RX gain = %.1f дБ", g);
-          cur_rx = g;
+            LOGI("RX gain = %.1f дБ", rx_pending);
+          cur_rx = rx_pending;
+          gain_changed = true;
         }
         g = P.tx_gain;
-        if (g != cur_tx) {
-          if (SoapySDRDevice_setGain(sdr, SOAPY_SDR_TX, channels[0], g) != 0)
+        if (g != tx_pending) { tx_pending = g; tx_pending_since = now; }
+        if (tx_pending != cur_tx && now - tx_pending_since > std::chrono::milliseconds(300)) {
+          if (SoapySDRDevice_setGain(sdr, SOAPY_SDR_TX, channels[0], tx_pending) != 0)
             LOGW("setGain tx fail: %s", SoapySDRDevice_lastError());
           else
-            LOGI("TX мощность = %.1f дБ", g);
-          cur_tx = g;
+            LOGI("TX мощность = %.1f дБ", tx_pending);
+          cur_tx = tx_pending;
+          gain_changed = true;
+        }
+        if (gain_changed) {  // после блокирующего setGain в RX накопились старые буферы: перечитываем, чтобы метки времени снова были свежими
+          for (int n = 0; n < 8 && !stop_;) {
+            int fl;
+            long long tns = last_time;
+            int r = SoapySDRDevice_readStream(sdr, rxStream, rx_buffs, rx_mtu, &fl, &tns, timeoutUs);
+            if (r < 0) continue;
+            last_time = tns;
+            n++;
+          }
         }
         int a = P.tx_amp, m = P.mod;
         if (a != cur_amp || m != cur_mod) {
