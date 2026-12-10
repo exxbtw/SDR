@@ -26,7 +26,7 @@
 #include "implot.h"
 
 #define main cli_main
-#include "main.cpp"
+#include "main8.cpp"
 #undef main
 
 // ImGui-интерфейс (./gui): график сигнала, полярный график, водопад, отладка, логи, управление.
@@ -89,6 +89,9 @@ struct Params {
   std::atomic<int> mod{(int)MODULATION};     // 0 - BPSK, 1 - QPSK
   std::atomic<bool> tx_enabled{true};  // передавать или только принимать
   std::atomic<bool> save_files{false}; // писать rxdata.pcm / txdata.pcm
+
+  // частотная синхронизация по преамбуле (коррекция сдвига несущих плат)
+  std::atomic<bool> fsync_enabled{true};
 
   // символьная синхронизация (глава 6)
   std::atomic<bool> sync_enabled{true};
@@ -231,6 +234,10 @@ struct DspStats {
   double sync_pos = 0;   // положение отсчета внутри символа
   double sync_step = 0;  // отсчетов на символ (в среднем)
   double rms = 0;        // RMS после согласованного фильтра, до нормировки
+  double eps_khz = 0;    // сдвиг частоты по преамбуле (eps * fs), кГц
+  double fs_metric = 0;  // нормированный максимум корреляции преамбулы (1 - идеально)
+  double fs_frames = 0;  // сколько преамбул принято
+  bool fs_locked = false;
   bool noise = true;
 };
 
@@ -333,6 +340,7 @@ class Dsp {
     }
     dropped_ = 0;
     gard_.reset_state();
+    fs_.reset();
     for (auto& v : mf_buf_) v = 0;
     mf_pos_ = 0;
     mf_sum_ = 0;
@@ -408,12 +416,22 @@ class Dsp {
       rot_ += cur * std::conj(prev);
     }
 
+    // проход 0: частотная синхронизация. Оценка eps идет по сырым отсчетам (преамбула),
+    // коррекция exp(-i*2*pi*eps*n) применяется, если включена галочка.
+    const bool fsync_on = P.fsync_enabled;
+    xc_.resize(n);
+    for (size_t k = 0; k < n; k++) {
+      C x(b.data[2 * k], b.data[2 * k + 1]);
+      fs_.feed(x);
+      xc_[k] = fsync_on ? fs_.correct(x) : x;
+    }
+
     // проход 1: согласованный фильтр (скользящее среднее по SPS отсчетам)
     yr_.resize(n);
     yi_.resize(n);
     double pow_sum = 0;
     for (size_t k = 0; k < n; k++) {
-      C x(b.data[2 * k], b.data[2 * k + 1]);
+      C x = xc_[k];
       mf_sum_ += x - mf_buf_[mf_pos_];
       mf_buf_[mf_pos_] = x;
       mf_pos_ = (mf_pos_ + 1) % SPS;
@@ -479,8 +497,8 @@ class Dsp {
     {
       std::lock_guard<std::mutex> lk(om_);
       for (size_t k = 0; k < n; k++) {
-        t_i_.push((float)b.data[2 * k]);
-        t_q_.push((float)b.data[2 * k + 1]);
+        t_i_.push((float)xc_[k].real());  // сигнал после частотной коррекции (без нее - сырой)
+        t_q_.push((float)xc_[k].imag());
         f_i_.push(fi_tmp_[k]);
         f_q_.push(fq_tmp_[k]);
       }
@@ -501,6 +519,10 @@ class Dsp {
         stats_.noise = peak_period_ < NOISE_PEAK;
       }
       stats_.rms = std::sqrt(pw_);
+      stats_.eps_khz = fs_.eps() * SAMPLE_RATE / 1e3;
+      stats_.fs_metric = fs_.last_quality();
+      stats_.fs_frames = (double)fs_.preambles();
+      stats_.fs_locked = fs_.locked();
       stats_.sync_step = step_avg_;
       if (!sym_tmp_.empty()) stats_.sync_pos = sym_tmp_.back()[2];
     }
@@ -531,6 +553,8 @@ class Dsp {
 
   // состояние только DSP-потока
   Gardner gard_;
+  FreqSync fs_{PREAMBLE_NT, FRAME_SAMPLES};
+  std::vector<C> xc_;  // отсчеты буфера после частотной коррекции
   double c_bloop_ = -1, c_zeta_ = -1, c_gd_ = -1;
   C mf_buf_[SPS];
   int mf_pos_ = 0;
@@ -1092,6 +1116,9 @@ static void draw_debug(Ui& ui, const Dsp::Snapshot& s) {
     kv("пик (буфер)", "%d из 2047", s.st.peak_buf);
     kv("пик (период)", "%d из 2047%s", s.st.peak_period, s.st.noise ? "  шум" : "");
     kv("сдвиг частоты", "%+.2f кГц", s.st.f_khz);
+    kv("fsync: сдвиг по преамбуле", "%+.3f кГц%s", s.st.eps_khz, s.st.fs_locked ? "" : "  (нет захвата)");
+    kv("fsync: качество (1 = идеально)", "%.2f", s.st.fs_metric);
+    kv("fsync: преамбул принято", "%.0f", s.st.fs_frames);
     kv("RMS после MF", "%.1f", s.st.rms);
     kv("sync: отсчет в символе", "%.2f", s.st.sync_pos);
     kv("sync: шаг символа", "%.4f отсч.", s.st.sync_step);
@@ -1226,6 +1253,11 @@ static void draw_side(Ui& ui) {
   ImGui::SameLine();
   bool sv = g_params.save_files.load();
   if (ImGui::Checkbox("писать .pcm", &sv)) g_params.save_files = sv;
+
+  ImGui::SeparatorText("Частотная синхронизация");
+  bool fon = g_params.fsync_enabled.load();
+  if (ImGui::Checkbox("коррекция включена", &fon)) g_params.fsync_enabled = fon;
+  ImGui::TextDisabled("оценка по преамбуле, см. вкладку \"Отладка\"");
 
   ImGui::SeparatorText("Символьная синхронизация");
   bool son = g_params.sync_enabled.load();

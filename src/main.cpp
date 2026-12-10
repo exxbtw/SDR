@@ -7,11 +7,16 @@
 #include <string.h>  //strcmp
 #include <math.h>    // M_PI
 #include <signal.h>  // Ctrl+C
+#include "freq_sync.h"  // частотная синхронизация по преамбуле
 
 // Передатчик
 #define SPS 10 // сэмплов на символ
 #define TX_AMPLITUDE 2000 // амплитуда символа, максимум 2047 (12 бит ЦАП)
 #define TX_HEADER_SAMPLES 6 // первые 6 комплексных сэмплов занимает флаг + timestamp
+#define PREAMBLE_SYMS 16 // символов в одной половине преамбулы; в кадре две одинаковые половины подряд
+#define PREAMBLE_NT (PREAMBLE_SYMS * SPS) // Nt: сдвиг между половинами в отсчетах (160 -> eps однозначна до +-3,1 кГц)
+#define FRAME_SAMPLES 1920 // период кадров = размер буфера
+#define PREAMBLE_SKIP_SYMS 1 // L из лекции: первые L символов каждой половины в сумму не берем (попробовать 0, 1, 2)
 
 typedef enum { TX_BPSK, TX_QPSK } tx_mod_t;
 
@@ -94,6 +99,12 @@ static void tx_build_buffer(int16_t *tx_buff, size_t tx_mtu, tx_mod_t mod)
     generate_bits(bits, num_symbols * bps);
     if (mod == TX_QPSK) map_qpsk(bits, symbols, num_symbols);
     else map_bpsk(bits, symbols, num_symbols);
+
+    // Преамбула: символы [P, 2P) повторяют символы [0, P), получается s[n + Nt] = s[n]
+    for (size_t i = 0; i < PREAMBLE_SYMS; i++) {
+        symbols[2 * (PREAMBLE_SYMS + i)] = symbols[2 * i];
+        symbols[2 * (PREAMBLE_SYMS + i) + 1] = symbols[2 * i + 1];
+    }
 
     upsample_zeros(symbols, num_symbols, up, SPS);
     convolution(up, shaped, total);
@@ -210,6 +221,7 @@ int run(const char *uri, bool is_tx) {
   printf("Start...\n");
   int peak = 0; // пик амплитуды приёма за период печати
   std::complex<double> rot = 0; // накопитель для оценки сдвига частоты между платами
+  FreqSync fsync(PREAMBLE_NT, FRAME_SAMPLES, PREAMBLE_SKIP_SYMS * SPS); // оценка по преамбуле
 
   while (running) {
     int flags;
@@ -231,10 +243,14 @@ int run(const char *uri, bool is_tx) {
       rot += cur * std::conj(prev);
     }
 
+    for (int i = 0; i < sr; i++)
+      fsync.feed(std::complex<double>(rx_buffer[2 * i], rx_buffer[2 * i + 1]));
+
     if (buffers_read % PRINT_EVERY == 0) {
       double f_khz = std::arg(rot) * SAMPLE_RATE / (2.0 * M_PI) / 1e3;
-      printf("Buffer: %zu - TimeDiff: %lli | Прием: пик %4d из 2047, сдвиг ~%+.2f кГц%s\n",
+      printf("Buffer: %zu - TimeDiff: %lli | Прием: пик %4d из 2047, сдвиг ~%+.2f кГц | преамбула: %+.3f кГц (кадров %llu)%s\n",
              buffers_read, timeNs - last_time, peak, f_khz,
+             fsync.eps() * SAMPLE_RATE / 1e3, fsync.preambles(),
              peak < NOISE_PEAK ? "  - ШУМ" : "");
       peak = 0;
       rot = 0;
